@@ -199,19 +199,6 @@ You only sign in once per project. The login survives rebuilds.
 - Run `check_isolation` before `git pull`, `reset`, `checkout` or `stash` on the host.
 - To stop the container: `docker stop $(docker ps -q --filter label=devcontainer.local_folder=$PWD)`.
 
-**Your editor:** open the repo folder normally, on the host, and keep a terminal running `up` next to
-your code (VS Code: **Terminal: Create New Terminal in Editor Area**). Review Claude's changes in
-the editor's git view. Don't install or run Claude on the host. For Shift+Enter / Ctrl+Enter to
-insert a new line in Claude in VS Code's terminal, add this to *Preferences: Open Keyboard
-Shortcuts (JSON)*:
-
-```json
-{ "key": "shift+enter", "command": "workbench.action.terminal.sendSequence",
-  "args": { "text": "\u001b\r" }, "when": "terminalFocus" },
-{ "key": "ctrl+enter", "command": "workbench.action.terminal.sendSequence",
-  "args": { "text": "\u001b\r" }, "when": "terminalFocus" }
-```
-
 ## Working with Claude in the terminal
 
 **tmux** (the session `claude`, inside the container):
@@ -223,23 +210,7 @@ Shortcuts (JSON)*:
 - `Ctrl-b` is tmux's prefix key, so Claude's own `Ctrl+B` (move a command to the background)
   becomes `Ctrl-b Ctrl-b`.
 
-**Claude** (press `?` on an empty prompt for all shortcuts):
-
-| Key / command | What it does |
-|---|---|
-| `\` then Enter (or Shift+Enter, see above) | New line |
-| `@path` | Attach a file, folder or image, e.g. `@screenshots/bug.png` |
-| `!command` | Run a shell command; Claude sees the output |
-| `Esc` / `Esc Esc` | Interrupt / rewind the conversation and Claude's file changes |
-| `Shift+Tab` | Permission mode: default → accept edits → plan |
-| `Ctrl+G` | Write the prompt in a text editor (`$EDITOR`) |
-| `Ctrl+O` | Show the full detail of what Claude ran |
-| `/init`, `/memory` | Create / edit `CLAUDE.md`, the project instructions Claude reads every time |
-| `/clear`, `/resume`, `claude -c` | New conversation / pick an earlier one / continue the last one |
-| `/rc` | Remote Control: continue this session from claude.ai/code or the phone app |
-
-**Screenshots:** you can't paste images into the terminal. Save them into `screenshots/` (it's
-git-ignored), then reference them with `@screenshots/x.png`.
+**Claude** (press `?` on an empty prompt for all shortcuts).
 
 **Conversations** are stored in the container's `/claude-config/projects/-workspace/`, one
 `.jsonl` file each, and are deleted after 30 days without use (change this with
@@ -278,9 +249,7 @@ secrets (`~/.ssh`, cloud credentials, the Docker socket) into the container.
 ## What is NOT covered
 
 - **Network access is unrestricted.** Claude can send anything it can read (the repo, its own
-  Claude login) anywhere. To limit this, add an egress firewall, such as Anthropic's reference
-  `init-firewall.sh` (in the `anthropics/claude-code` repo, `.devcontainer/`). It needs
-  `NET_ADMIN`/`NET_RAW`.
+  Claude login) anywhere.
 - **Everything not protected is writable.** Keep secrets out of logs, caches and other files.
 - **Code you run on the host is code Claude can edit.** That includes the app itself,
   `requirements.txt` (installing a package runs its code), `make`, `npm run`, and editor features
