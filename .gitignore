@@ -1,0 +1,20 @@
+# Hidden paths: real on the host, hidden in the container. Never commit.
+# /credentials/
+# /.env
+
+# Host Python venv (hidden in the container) and other local venvs.
+.venv/
+venv/
+
+# Editor config stays local (read-only inside the container).
+/.vscode/
+/.idea/
+
+# Private dependencies built on the host for the container (host/up).
+/.wheels/
+
+# Anything local.
+/__local__/
+
+__pycache__/
+node_modules/

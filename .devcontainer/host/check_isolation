@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""HOST script.
+
+Verifies the isolation of this project's dev container:
+- protected paths (read from devcontainer.json, so new ones are checked automatically),
+- no credentials or editor connection in the container,
+- host repo state.
+`up` runs it on every start; also run it before git pull/reset/checkout/stash on the host.
+Exit code 1 if anything FAILs.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import devlib  # pyright: ignore[reportMissingImports]
+
+if __name__ == "__main__":
+    sys.exit(0 if devlib.check_isolation(devlib.load_project_or_exit()) else 1)

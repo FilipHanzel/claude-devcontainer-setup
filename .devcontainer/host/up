@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""HOST script.
+
+One command to start working in this project:
+1. builds private dependencies (requirements-private.txt, optional) as wheels on the host,
+   because the container has no credentials to fetch them
+2. creates or starts the dev container (Dev Containers CLI)
+3. runs check_isolation, and stops if anything FAILs
+4. attaches to the persistent Claude tmux session (spin_up_claude)
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import devlib
+from devlib import Project, err
+
+
+@dataclass(frozen=True)
+class Options:
+    rebuild: bool  # recreate the container (also set by --fresh)
+    fresh: bool  # no build cache, pull the base image
+    update_private: bool  # rebuild private wheels, install them into the running container
+    attach: bool  # attach to Claude at the end
+
+
+def parse_args(argv: list[str]) -> Options:
+    ap = argparse.ArgumentParser(prog="up", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="recreate the container (after changing .devcontainer/); Claude login is kept",
+    )
+    group.add_argument(
+        "--fresh",
+        action="store_true",
+        help="like --rebuild, without Docker's build cache: latest Claude Code, system updates and base image",
+    )
+    ap.add_argument(
+        "--update-private",
+        action="store_true",
+        help="rebuild the private wheels and install them into the running container",
+    )
+    ap.add_argument(
+        "--no-attach",
+        action="store_true",
+        help="start and check only",
+    )
+    a = ap.parse_args(argv)
+    return Options(rebuild=a.rebuild or a.fresh, fresh=a.fresh, update_private=a.update_private, attach=not a.no_attach)
+
+
+# ------------------------------------------------------------------ private wheels
+# The container has no credentials, so git+ssh dependencies in requirements-private.txt are
+# built here on the host, with your access, and the container installs them from .wheels/.
+#
+# SECURITY: building a package runs its code on the host, so requirements-private.txt must be
+# read-only in the container (a mount in devcontainer.json); this script refuses otherwise.
+# .wheels/ is writable from inside the container. That is fine ONLY because the host never
+# installs from it; it only builds into it. Never `pip install .wheels/...` on the host.
+
+
+@dataclass(frozen=True)
+class Private:
+    reqs: str  # requirements-private.txt
+    wheels: str  # .wheels/
+
+    @classmethod
+    def of(cls, project: Project) -> Private:
+        return cls(os.path.join(project.root, "requirements-private.txt"), os.path.join(project.root, ".wheels"))
+
+    def wanted(self) -> bool:
+        if not os.path.isfile(self.reqs):
+            return False
+        with open(self.reqs, encoding="utf-8") as f:
+            return any(line.strip() and not line.strip().startswith("#") for line in f)
+
+    def built(self) -> list[str]:
+        if not os.path.isdir(self.wheels):
+            return []
+        return sorted(f for f in os.listdir(self.wheels) if f.endswith(".whl"))
+
+
+def protected_readonly(project: Project, rel: str) -> bool:
+    return any(p.kind == "readonly" and p.readonly and p.path == rel for p in project.protected)
+
+
+def build_wheels(project: Project, private: Private) -> bool:
+    py = os.path.join(project.root, ".venv", "bin", "python")
+    if not os.access(py, os.X_OK):
+        py = "python3"
+    tmp = tempfile.mkdtemp()
+    try:
+        print("Building private wheels from requirements-private.txt (uses your git access on the host) ...")
+        r = subprocess.run(
+            [py, "-m", "pip", "wheel", "--progress-bar", "off", "--no-deps", "-r", private.reqs, "-w", tmp], check=False
+        )
+        built = [f for f in os.listdir(tmp) if f.endswith(".whl")]
+        if r.returncode != 0 or not built:
+            err("Building private wheels FAILED. Can this terminal reach the private repos? Try: ssh -T git@github.com")
+            return False
+        # Replace .wheels/ only after a successful build: a failed build keeps the working wheels.
+        shutil.rmtree(private.wheels, ignore_errors=True)
+        os.makedirs(private.wheels)
+        for f in built:
+            shutil.move(os.path.join(tmp, f), private.wheels)
+        print("Private wheels:\n" + "\n".join("  " + f for f in private.built()))
+        return True
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def install_wheels_into_container(project: Project) -> bool:
+    cid = devlib.container_id(project)
+    if not cid:
+        err(f"No running container found for {project.root}: can't install the wheels.")
+        return False
+    print("Installing private wheels into the container ...")
+    # 1st call: reinstall even if the version number didn't change.
+    # 2nd call: resolve their dependencies together with the requirements.txt pins.
+    script = """set -e; pip="$VIRTUAL_ENV/bin/pip"
+        reqs=$( [ -f requirements.txt ] && echo "-r requirements.txt" )
+        "$pip" install --progress-bar off --force-reinstall --no-deps .wheels/*.whl
+        "$pip" install --progress-bar off $reqs .wheels/*.whl"""
+    return (
+        subprocess.run(
+            ["docker", "exec", "-u", project.user, "-w", project.workspace, cid, "bash", "-c", script], check=False
+        ).returncode
+        == 0
+    )
+
+
+def prepare_private(project: Project, opts: Options) -> bool:
+    private = Private.of(project)
+    if not private.wanted():
+        return True
+    if not protected_readonly(project, "requirements-private.txt"):
+        err(
+            "requirements-private.txt is not read-only in the container. Uncomment its mount\n"
+            "in .devcontainer/devcontainer.json before building private wheels (see README)."
+        )
+        return False
+    if not (opts.rebuild or opts.update_private or not private.built()):
+        return True
+    if build_wheels(project, private):
+        return True
+    if opts.rebuild and not opts.update_private and private.built():
+        err("WARNING: continuing with the existing (possibly outdated) wheels in .wheels/")
+        return True
+    return False
+
+
+# ------------------------------------------------------------------ container
+
+
+def base_image(project: Project) -> str | None:
+    dockerfile = project.config.get("build", {}).get("dockerfile", "Dockerfile")
+    with open(os.path.join(project.root, ".devcontainer", dockerfile), encoding="utf-8") as f:
+        for line in f:
+            parts = line.split()
+            if parts and parts[0].upper() == "FROM":
+                return next((p for p in parts[1:] if not p.startswith("--")), None)
+    return None
+
+
+def run_logged(cmd: list[str], log_path: str) -> int:
+    """Run cmd, showing its output live and saving it to log_path. Return the exit code."""
+    with open(log_path, "wb") as log, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        assert proc.stdout is not None
+        while chunk := os.read(proc.stdout.fileno(), 65536):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            log.write(chunk)
+        return proc.wait()
+
+
+def start_container(project: Project, opts: Options) -> bool:
+    if opts.fresh:
+        base = base_image(project)
+        if base:
+            print(f"Pulling the latest base image ({base}) ...")
+            if subprocess.run(["docker", "pull", base], check=False).returncode != 0:
+                return False
+    cmd = ["devcontainer", "up", "--workspace-folder", project.root]
+    if opts.rebuild:
+        cmd.append("--remove-existing-container")
+    if opts.fresh:
+        cmd.append("--build-no-cache")
+    log = os.path.join(tempfile.gettempdir(), f"{os.path.basename(project.root)}-up-{getpass.getuser()}.log")
+    print(f"Starting dev container for {project.root} (log: {log}) ...")
+    if run_logged(cmd, log) != 0:
+        err(f"devcontainer up failed, see {log}")
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ main
+
+
+def main(argv: list[str]) -> int:
+    # Line by line, so our messages stay in order with Docker's and pip's output in pipes/logs.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(line_buffering=True)
+    opts = parse_args(argv)
+    if not shutil.which("devcontainer"):
+        err("devcontainer CLI not found: npm install -g @devcontainers/cli")
+        return 1
+    if not devlib.docker_ok():
+        err("Can't reach Docker. Is 'docker' in `id -nG`? If not, log in again.")
+        return 1
+    project = devlib.load_project_or_exit()
+
+    if not prepare_private(project, opts):  # 1. private wheels
+        return 1
+    if not start_container(project, opts):  # 2. container
+        return 1
+    # A new container installs the wheels itself (postCreateCommand); an existing one needs this.
+    if (
+        opts.update_private
+        and not opts.rebuild
+        and Private.of(project).built()
+        and not install_wheels_into_container(project)
+    ):
+        return 1
+    print()
+    if not devlib.check_isolation(project):  # 3. isolation check
+        err("\nIsolation check FAILED: not attaching. Fix the FAIL lines above (often: up --rebuild).")
+        return 1
+    if not opts.attach:  # 4. Claude
+        return 0
+    print()
+    return devlib.attach(project)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

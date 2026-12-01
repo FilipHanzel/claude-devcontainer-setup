@@ -1,0 +1,108 @@
+// Isolated dev container for Claude Code.
+// Start it with `.devcontainer/host/up` (Dev Containers CLI), NOT with an editor's
+// "Reopen in Container" / "Attach": editors that connect to a container forward your SSH
+// agent, git credentials and display into it.
+//
+// Per project, change:
+// - "name",
+// - APT_PACKAGES,
+// - protected paths block in "mounts",
+// - postCreateCommand (and the Dockerfile only for anything else needing root).
+// Everything marked GENERIC should stay as it is.
+//
+{
+  "name": "project-name",
+
+  // GENERIC: runs on the HOST before the container is created. Creates missing mount points
+  // for the protected paths below (Docker would otherwise create them owned by root).
+  "initializeCommand": "python3 \"${localWorkspaceFolder}/.devcontainer/host/protected_paths\" prepare",
+
+  "build": {
+    "dockerfile": "Dockerfile",
+    "args": {
+      // The container user. Must be the same as "remoteUser" below (the scripts check this).
+      "USERNAME": "dev",
+      // System packages the project needs, space-separated (installed as root at build time).
+      "APT_PACKAGES": ""
+    }
+  },
+
+  "features": {
+    "ghcr.io/devcontainers/features/node:2.1.2": {},
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1": {}
+  },
+
+  // GENERIC: the scripts and protected paths assume the repo is mounted at /workspace.
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+
+  // The container user: the same name as USERNAME above. It's non-root, has no sudo
+  // (Dockerfile) and no extra capabilities, so nothing in the container can unmount the
+  // protected paths. Never add "--privileged" or "--cap-add=SYS_ADMIN".
+  // Its UID is matched to your host user, so files Claude writes are owned by you.
+  "remoteUser": "dev",
+
+  // Chromium (Playwright) needs more shared memory than Docker's 64 MB default.
+  "runArgs": ["--shm-size=1g"],
+
+  // Nested mounts are applied after the /workspace bind mount, so they win.
+  // Every mount with a target inside /workspace is checked by host/check_isolation.
+  "mounts": [
+    // PROTECTED PATHS: project-specific. Three patterns (only the path changes):
+    //   - Hide a folder (looks empty, read-only):
+    //     "source=empty-${devcontainerId},target=/workspace/PATH,type=volume,readonly"
+    //   - Hide a file (looks empty, read-only):
+    //     "source=/dev/null,target=/workspace/PATH,type=bind,readonly"
+    //   - Read-only (visible, not writable), for things the host trusts or executes:
+    //     "source=${localWorkspaceFolder}/PATH,target=/workspace/PATH,type=bind,readonly"
+    //
+    // Hidden folders/files are created on the host if missing. Add hidden paths to .gitignore.
+    // Read-only paths must exist (except .vscode/.idea, which are created).
+    //
+    //  "source=empty-${devcontainerId},target=/workspace/credentials,type=volume,readonly",
+    //  "source=/dev/null,target=/workspace/.env,type=bind,readonly",
+    //
+    // Private git+ssh dependencies (see README): the host builds them, which runs their code.
+    //
+    //  "source=${localWorkspaceFolder}/requirements-private.txt,target=/workspace/requirements-private.txt,type=bind,readonly",
+
+
+    // GENERIC protected paths: keep these.
+    // The host's Python venv: code planted there would run on the host.
+    "source=empty-${devcontainerId},target=/workspace/.venv,type=volume,readonly",
+    // This config and the host scripts: Claude can read, not loosen its own sandbox.
+    "source=${localWorkspaceFolder}/.devcontainer,target=/workspace/.devcontainer,type=bind,readonly",
+    // Host editors run tasks, run configurations and settings from these (kept local).
+    "source=${localWorkspaceFolder}/.vscode,target=/workspace/.vscode,type=bind,readonly",
+    "source=${localWorkspaceFolder}/.idea,target=/workspace/.idea,type=bind,readonly",
+    // Host git runs hooks and commands set in its config (core.fsmonitor, filters, ...).
+    "source=empty-${devcontainerId},target=/workspace/.git/hooks,type=volume,readonly",
+    "source=${localWorkspaceFolder}/.git/config,target=/workspace/.git/config,type=bind,readonly",
+
+    // GENERIC: Claude login, settings and history, kept across rebuilds.
+    "source=claude-config-${devcontainerId},target=/claude-config,type=volume"
+  ],
+
+  // GENERIC.
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/claude-config",
+    "SSH_AUTH_SOCK": "",
+    // No credentials in here: make git/ssh fail immediately instead of waiting for a prompt.
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+    // Claude Code is installed at build time, owned by root, so it can't update itself
+    // (and nothing in the container can modify it). Update with: host/up --fresh.
+    "DISABLE_AUTOUPDATER": "1"
+  },
+
+  // Project-specific. Runs as the container user, without sudo: system packages go in APT_PACKAGES.
+  // Entries of this object run IN PARALLEL; chain dependent steps with && in one entry.
+  // (Progress bars are off: they turn into a wall of text when the output is relayed.)
+  "postCreateCommand": {
+    // The container's venv in /opt/venv ($VIRTUAL_ENV; /workspace/.venv is the host's, hidden here).
+    // Installs requirements.txt plus private wheels built by host/up, in one pip call.
+    "setup-venv": "python -m venv \"$VIRTUAL_ENV\" && reqs=$( [ -f requirements.txt ] && echo '-r requirements.txt'; ls .wheels/*.whl 2>/dev/null; true ) && { [ -z \"$reqs\" ] || \"$VIRTUAL_ENV/bin/pip\" install --progress-bar off $reqs; }",
+    // Browser for Claude (Playwright). Remove together with the Dockerfile block if not needed.
+    "claude-needs-browser": "echo 'Installing Playwright Chromium (log: /tmp/playwright-install.log) ...' && { npx -y playwright install chromium > /tmp/playwright-install.log 2>&1 || { tail -n 30 /tmp/playwright-install.log; exit 1; }; } && echo 'Playwright Chromium installed.'"
+  }
+}
